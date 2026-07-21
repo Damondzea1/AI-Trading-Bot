@@ -54,6 +54,16 @@ input string InpLLMModel         = "claude-sonnet-5";
 input int    InpLLMMaxTokens     = 500;
 input double InpMinLLMConfidence = 65.0;                       // reject LLM decisions below this
 
+//--- backtest inputs -- WebRequest (the LLM step) does not work inside Strategy Tester,
+//--- so InpBacktestMode bypasses the LLM entirely and trades directly off the quant
+//--- composite score. This only exercises Structure/Liquidity/SMC/MTF -- none of the
+//--- LLM's news/session/pattern judgment -- so live/demo behavior will differ.
+input bool   InpBacktestMode        = false;
+input double InpBacktestSLBufferATR = 0.25;  // extra ATR buffer beyond the structural stop level
+input double InpBacktestTP1R        = 1.0;   // TP1 as a multiple of the stop distance (R)
+input double InpBacktestTP2R        = 2.0;
+input double InpBacktestTP3R        = 3.0;
+
 //--- execution/risk inputs
 input double InpRiskPercent      = 0.5;      // % of equity risked per trade (across all TP legs combined)
 input double InpMaxSpreadPoints  = 30.0;
@@ -163,31 +173,48 @@ void OnTick()
       return;
      }
 
-   //--- 3. LLM synthesis
+   //--- 3. decision: quant-only in backtest mode (no WebRequest in Strategy Tester), LLM synthesis otherwise
    TradeDecision decision;
-   string llmError;
-   bool llmOk = LTMS_RequestLLMDecision(InpLLMApiUrl,InpLLMApiKey,InpLLMModel,InpLLMMaxTokens,
-                                         InpMasterPromptFile,confluence,_Symbol,_Period,
-                                         decision,llmError);
-   if(!llmOk)
+   string llmError="";
+   bool decisionOk;
+
+   if(InpBacktestMode)
+     {
+      decisionOk = LTMS_BuildQuantOnlyDecision(_Symbol,_Period,confluence,
+                                                InpBacktestSLBufferATR,
+                                                InpBacktestTP1R,InpBacktestTP2R,InpBacktestTP3R,
+                                                decision);
+      if(!decisionOk)
+         llmError="Quant-only decision could not derive a valid stop distance from the structure/liquidity levels";
+     }
+   else
+     {
+      decisionOk = LTMS_RequestLLMDecision(InpLLMApiUrl,InpLLMApiKey,InpLLMModel,InpLLMMaxTokens,
+                                            InpMasterPromptFile,confluence,_Symbol,_Period,
+                                            decision,llmError);
+     }
+
+   if(!decisionOk)
      {
       TradeDecision failedDecision;
       failedDecision.confidence=0.0; failedDecision.riskRating="";
       failedDecision.entry=0.0; failedDecision.sl=0.0;
       failedDecision.tp1=0.0; failedDecision.tp2=0.0; failedDecision.tp3=0.0;
       failedDecision.direction=DIR_NO_TRADE;
-      failedDecision.reason="LLM call failed";
+      failedDecision.reason=InpBacktestMode? "Quant-only decision failed" : "LLM call failed";
       ulong noTickets[];
       LTMS_JournalDecision(InpJournalFile,_Symbol,_Period,confluence,failedDecision,llmError,noTickets);
-      Print("LTMS: LLM call failed, treating as NO TRADE -- ",llmError);
+      Print("LTMS: decision step failed, treating as NO TRADE -- ",llmError);
       return;
      }
 
-   if(decision.direction==DIR_NO_TRADE || decision.confidence<InpMinLLMConfidence)
+   //--- InpMinLLMConfidence gates the LLM's self-reported confidence; in backtest mode the quant
+   //--- veto in LTMS_BuildConfluence already enforced the minimum composite-score conviction.
+   if(decision.direction==DIR_NO_TRADE || (!InpBacktestMode && decision.confidence<InpMinLLMConfidence))
      {
       ulong noTickets[];
       LTMS_JournalDecision(InpJournalFile,_Symbol,_Period,confluence,decision,"",noTickets);
-      Print("LTMS: NO TRADE (LLM) confidence=",decision.confidence," -- ",decision.reason);
+      Print("LTMS: NO TRADE (",(InpBacktestMode?"quant-only":"LLM"),") confidence=",decision.confidence," -- ",decision.reason);
       return;
      }
 

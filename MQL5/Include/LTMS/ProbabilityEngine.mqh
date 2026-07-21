@@ -110,4 +110,81 @@ bool LTMS_BuildConfluence(const string symbol,const ENUM_TIMEFRAMES executionTf,
    return true;
   }
 
+//+------------------------------------------------------------------+
+//| BACKTEST-ONLY decision path: no LLM call. WebRequest does not     |
+//| work inside Strategy Tester, so this derives a full decision      |
+//| straight from the quant snapshot -- it does NOT get the LLM's     |
+//| qualitative news/session/pattern judgment, only the deterministic |
+//| structure/liquidity/SMC/MTF evidence that already cleared the     |
+//| hard veto in LTMS_BuildConfluence.                                 |
+//|                                                                    |
+//| SL is placed beyond whichever is more protective of the last       |
+//| structural swing point or the opposing resting-liquidity level,   |
+//| plus an ATR buffer. TP1/2/3 are R-multiples of that stop distance.|
+//+------------------------------------------------------------------+
+bool LTMS_BuildQuantOnlyDecision(const string symbol,const ENUM_TIMEFRAMES tf,
+                                  const ConfluenceSnapshot &c,
+                                  const double slBufferAtrMult,
+                                  const double tp1R,const double tp2R,const double tp3R,
+                                  TradeDecision &decision)
+  {
+   decision.confidence=0.0;
+   decision.riskRating="";
+   decision.entry=0.0; decision.sl=0.0; decision.tp1=0.0; decision.tp2=0.0; decision.tp3=0.0;
+   decision.reason="";
+   decision.valid=false;
+   decision.direction=DIR_NO_TRADE;
+
+   if(c.suggestedDirection!=DIR_BUY && c.suggestedDirection!=DIR_SELL)
+      return false;
+
+   double atr=0.0;
+   int atrHandle=iATR(symbol,tf,14);
+   if(atrHandle!=INVALID_HANDLE)
+     {
+      double buf[];
+      ArraySetAsSeries(buf,true);
+      if(CopyBuffer(atrHandle,0,0,1,buf)>0) atr=buf[0];
+      IndicatorRelease(atrHandle);
+     }
+   double buffer = atr*slBufferAtrMult;
+
+   double ask=SymbolInfoDouble(symbol,SYMBOL_ASK);
+   double bid=SymbolInfoDouble(symbol,SYMBOL_BID);
+
+   decision.direction=c.suggestedDirection;
+   decision.confidence=MathAbs(c.compositeScore);
+   decision.riskRating = (decision.confidence>=70.0? "Low" : (decision.confidence>=40.0? "Moderate" : "High"));
+
+   double risk=0.0;
+   if(c.suggestedDirection==DIR_BUY)
+     {
+      decision.entry = ask;
+      double structuralStop = MathMin(c.structure.lastSwingLow,c.liquidity.sellSideLevel);
+      decision.sl = structuralStop - buffer;
+      risk = decision.entry-decision.sl;
+      if(risk<=0.0) { decision.direction=DIR_NO_TRADE; return false; }
+      decision.tp1 = decision.entry + risk*tp1R;
+      decision.tp2 = decision.entry + risk*tp2R;
+      decision.tp3 = decision.entry + risk*tp3R;
+     }
+   else
+     {
+      decision.entry = bid;
+      double structuralStop = MathMax(c.structure.lastSwingHigh,c.liquidity.buySideLevel);
+      decision.sl = structuralStop + buffer;
+      risk = decision.sl-decision.entry;
+      if(risk<=0.0) { decision.direction=DIR_NO_TRADE; return false; }
+      decision.tp1 = decision.entry - risk*tp1R;
+      decision.tp2 = decision.entry - risk*tp2R;
+      decision.tp3 = decision.entry - risk*tp3R;
+     }
+
+   decision.reason=StringFormat(
+      "Quant-only backtest mode (no LLM): composite=%.1f structure=%.1f liquidity=%.1f smc=%.1f mtf=%.1f",
+      c.compositeScore,c.structure.score,c.liquidity.score,c.smc.score,c.mtf.alignmentScore);
+   decision.valid=true;
+   return true;
+  }
+
 #endif // LTMS_PROBABILITY_ENGINE_MQH
