@@ -35,6 +35,10 @@ input int    SlippagePoints            = 10;
 input bool   ExitOnBiasFlip            = true;  // close a position if composite bias reverses against it
 input bool   VerboseTradeLog           = true;  // print the reason for every skipped/executed trade to Experts log
 
+input group "--- Diagnostics (v5) ---"
+input bool   EnableDiagnosticLog = true;                       // log every processed bar's composite breakdown + gate states to CSV, regardless of EnableTrading
+input string DiagnosticLogFile   = "DEZZY_Diagnostics.csv";    // written to <terminal data folder>\MQL5\Files\
+
 input group "--- Lot Sizing (v5) ---"
 input int    LotSizingMode      = 1;  // 0=Fixed 1=Risk% of Balance 2=Risk% of Equity 3=Volatility-Scaled (ATR-decoupled risk)
 input double FixedLotSize       = 0.10;
@@ -314,6 +318,21 @@ void OnTick()
                  pdZone, pdProbability, nearestZoneScore, sessionQuality, pattern,
                  biasOverall, compositeScore, compositeBreakdown);
 
+   // computed once here (unconditionally, regardless of EnableTrading) so the diagnostic
+   // log and the trade gates below both see the same values for this bar
+   double spreadPoints    = (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   int    openPositionsNow = CountOpenPositions();
+   bool   wouldHaveTraded = sessionTradeOK && (spreadPoints <= MaxSpreadPoints) &&
+                            (openPositionsNow < MaxConcurrentPositions) &&
+                            (compositeScore >= MinCompositeScoreToTrade) &&
+                            (biasOverall != "NEUTRAL");
+
+   if(EnableDiagnosticLog)
+      LogDiagnosticRow(phaseLabel, phaseBias, phaseConfidence, sweepDetected, sweepDir, sweepConfidence,
+                        pdZone, pdProbability, nearestZoneScore, sessionName, sessionQuality, sessionTradeOK,
+                        spreadPoints, pattern, compositeScore, compositeBreakdown, biasOverall,
+                        openPositionsNow, wouldHaveTraded);
+
    DrawPanel(phaseLabel, phaseBias, phaseConfidence,
              sweepDetected, sweepDir, sweepConfidence,
              pdZone, pdStrength, pdProbability, pdSwingHigh, pdSwingLow, pdEq,
@@ -333,13 +352,11 @@ void OnTick()
    if(!sessionTradeOK)
      { if(VerboseTradeLog) Print("DEZZY_MI_v5 SKIP: session not open for trading (", sessionName, ")"); return; }
 
-   double spreadPoints = (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
    if(spreadPoints > MaxSpreadPoints)
      { if(VerboseTradeLog) Print("DEZZY_MI_v5 SKIP: spread ", spreadPoints, " > max ", MaxSpreadPoints); return; }
 
-   int openPositions = CountOpenPositions();
-   if(openPositions >= MaxConcurrentPositions)
-     { if(VerboseTradeLog) Print("DEZZY_MI_v5 SKIP: ", openPositions, " open position(s) >= max ", MaxConcurrentPositions); return; }
+   if(openPositionsNow >= MaxConcurrentPositions)
+     { if(VerboseTradeLog) Print("DEZZY_MI_v5 SKIP: ", openPositionsNow, " open position(s) >= max ", MaxConcurrentPositions); return; }
 
    if(compositeScore < MinCompositeScoreToTrade)
      { if(VerboseTradeLog) Print("DEZZY_MI_v5 SKIP: score ", compositeScore, " < threshold ", MinCompositeScoreToTrade, " (bias was ", biasOverall, ")"); return; }
@@ -2144,5 +2161,47 @@ void DrawChannelOnChart(string channelType, datetime tStart, datetime tEnd,
    ObjectSetInteger(0, labelName, OBJPROP_SELECTABLE, false);
 
    ChartRedraw();
+  }
+//+------------------------------------------------------------------+
+//| DIAGNOSTIC LOGGING (v5)                                           |
+//| Appends one row per processed bar to DiagnosticLogFile, regardless|
+//| of EnableTrading or any trade gate -- so a backtest can be        |
+//| reviewed afterward to see the composite score's full trajectory,  |
+//| which gate (if any) blocked each bar, and what MinCompositeScore- |
+//| ToTrade / BrokerGMTOffsetHrs would actually need to be to fire.   |
+//+------------------------------------------------------------------+
+void LogDiagnosticRow(const string phaseLabel, const string phaseBias, const int phaseConfidence,
+                       const bool sweepDetected, const string sweepDir, const int sweepConfidence,
+                       const string pdZone, const int pdProbability, const int nearestZoneScore,
+                       const string sessionName, const int sessionQuality, const bool sessionTradeOK,
+                       const double spreadPoints, const PatternResult &pattern,
+                       const int compositeScore, const string compositeBreakdown, const string biasOverall,
+                       const int openPositionsNow, const bool wouldHaveTraded)
+  {
+   bool isNew = !FileIsExist(DiagnosticLogFile);
+   int h = FileOpen(DiagnosticLogFile, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI, ';');
+   if(h == INVALID_HANDLE) return;
+   FileSeek(h, 0, SEEK_END);
+
+   if(isNew)
+      FileWrite(h, "time", "symbol", "tf",
+                "phase_label", "phase_bias", "phase_conf",
+                "sweep", "sweep_dir", "sweep_conf",
+                "pd_zone", "pd_prob", "zone_score",
+                "session", "session_quality", "session_trade_ok", "spread_points",
+                "pattern_name", "pattern_confirmed", "pattern_conf",
+                "composite_score", "bias_overall", "breakdown",
+                "open_positions", "would_have_traded");
+
+   FileWrite(h, TimeToString(TimeCurrent(), TIME_DATE | TIME_SECONDS), _Symbol, EnumToString(_Period),
+             phaseLabel, phaseBias, phaseConfidence,
+             sweepDetected ? "true" : "false", sweepDir, sweepConfidence,
+             pdZone, pdProbability, nearestZoneScore,
+             sessionName, sessionQuality, sessionTradeOK ? "true" : "false", spreadPoints,
+             pattern.name, pattern.confirmed ? "true" : "false", pattern.confidence,
+             compositeScore, biasOverall, compositeBreakdown,
+             openPositionsNow, wouldHaveTraded ? "true" : "false");
+
+   FileClose(h);
   }
 //+------------------------------------------------------------------+
