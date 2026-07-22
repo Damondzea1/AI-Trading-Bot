@@ -85,6 +85,12 @@ input int    LondonEndGMT         = 12;
 input int    NYStartGMT           = 12;
 input int    NYEndGMT             = 16;
 
+input group "--- Session Trade Toggles ---"
+input bool   TradeAsianSession    = true;   // only NY + Asian trade by default
+input bool   TradeLondonSession   = false;
+input bool   TradeNYSession       = true;
+input bool   TradeOverlapSession  = false;  // London/NY overlap -- still includes London hours
+
 input group "=== Momentum / Volume ==="
 input int    RSIPeriod            = 14;
 input int    VolMAPeriod          = 20;
@@ -927,14 +933,16 @@ void GetSessionInfo(string &sessionName, string &volatility, int &quality, bool 
    bool inLondon = (gmtHour >= LondonStartGMT && gmtHour < LondonEndGMT);
    bool inNY     = (gmtHour >= NYStartGMT     && gmtHour < NYEndGMT);
 
+   // tradeOK is now gated by the Trade*Session inputs, not hardcoded per session --
+   // this file's default has only New York and Asian enabled.
    if(inLondon && inNY)
-     { sessionName = "LONDON / NY OVERLAP"; volatility = "VERY HIGH"; quality = 90; tradeOK = true; }
+     { sessionName = "LONDON / NY OVERLAP"; volatility = "VERY HIGH"; quality = 90; tradeOK = TradeOverlapSession; }
    else if(inLondon)
-     { sessionName = "LONDON"; volatility = "HIGH"; quality = 80; tradeOK = true; }
+     { sessionName = "LONDON"; volatility = "HIGH"; quality = 80; tradeOK = TradeLondonSession; }
    else if(inNY)
-     { sessionName = "NEW YORK"; volatility = "HIGH"; quality = 78; tradeOK = true; }
+     { sessionName = "NEW YORK"; volatility = "HIGH"; quality = 78; tradeOK = TradeNYSession; }
    else if(inAsian)
-     { sessionName = "ASIAN"; volatility = "LOW (range-building)"; quality = 40; tradeOK = false; }
+     { sessionName = "ASIAN"; volatility = "LOW (range-building)"; quality = 40; tradeOK = TradeAsianSession; }
    else
      { sessionName = "OFF-SESSION / TRANSITION"; volatility = "LOW"; quality = 25; tradeOK = false; }
   }
