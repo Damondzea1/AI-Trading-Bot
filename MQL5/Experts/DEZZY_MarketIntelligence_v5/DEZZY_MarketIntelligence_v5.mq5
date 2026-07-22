@@ -32,7 +32,8 @@ input int    MinCompositeScoreToTrade  = 70;    // out of 100; below this, no ne
 input int    MaxConcurrentPositions    = 1;
 input double MaxSpreadPoints           = 20;
 input int    SlippagePoints            = 10;
-input bool   ExitOnBiasFlip            = true;  // close a position if composite bias reverses against it
+input bool   ExitOnBiasFlip            = true;  // close a position if composite bias reverses straight to the opposite direction
+input bool   ExitOnBiasNeutral         = true;  // hold while bias keeps agreeing with the position; close once it fades to NEUTRAL. A fresh entry then requires a newly-confirmed direction via the normal entry gates (MinCompositeScoreToTrade + non-NEUTRAL bias).
 input bool   VerboseTradeLog           = true;  // print the reason for every skipped/executed trade to Experts log
 
 input group "--- Diagnostics (v5) ---"
@@ -46,8 +47,8 @@ input double RiskPercentPerTrade = 1.0;
 
 input group "--- Stops / Targets (v5) ---"
 input double SL_ATRmult         = 1.5;  // stop loss = this * ATR from entry
-input double TP_RRmultiple      = 2.0;  // fallback take-profit = SL distance * this
-input bool   UseZoneBasedTP     = true; // if an opposing S/R zone exists ahead, target it instead of fixed RR
+input double TP_RRmultiple      = 3.0;  // take-profit = SL distance * this (3:1 target)
+input bool   UseZoneBasedTP     = false; // if true, an opposing S/R zone ahead overrides the fixed RR target above -- leave false to keep every trade at the 3:1 target
 
 input group "--- Trailing Stop (v5) ---"
 input bool   EnableTrailingStop = true;
@@ -515,6 +516,18 @@ void ManageOpenPositions(double atrNow, string biasOverall)
       double curTP = PositionGetDouble(POSITION_TP);
       double curPrice = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
 
+      // Hold while the composite bias keeps agreeing with this position's direction.
+      // Close once conviction fades to NEUTRAL (rather than waiting for an outright
+      // flip) -- a new position only opens again once the normal entry gates see a
+      // freshly confirmed direction (MinCompositeScoreToTrade + non-NEUTRAL bias).
+      if(ExitOnBiasNeutral && biasOverall == "NEUTRAL")
+        {
+         trade.PositionClose(ticket);
+         continue;
+        }
+
+      // Straight reversal (bias jumps directly to the opposite side without passing
+      // through NEUTRAL first) -- still worth closing immediately rather than waiting.
       if(ExitOnBiasFlip)
         {
          bool flipped = isBuy ? (biasOverall == "SELL WATCH") : (biasOverall == "BUY WATCH");
