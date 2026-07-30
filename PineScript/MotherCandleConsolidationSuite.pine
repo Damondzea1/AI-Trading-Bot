@@ -1,0 +1,298 @@
+//@version=6
+
+// ---------------------------------------------------------------------
+// Mother Candle Consolidation Suite
+// A modular decision-support indicator, not an entry-signal script.
+// It never plots buy/sell arrows -- it only surfaces context so a
+// trader can judge whether the current market state currently permits
+// considering a trade, and why.
+//
+// Modules (ports of MQL5/Include/MotherCandleSuite/*.mqh):
+//   1. Mother Candle Consolidation -- one candle's high/low range
+//      contains the following candles' BODIES until a breakout. The
+//      breakout candle seeds the next mother candle.
+//   2. Liquidity Sweep Memory Map -- remembers every mother-candle edge
+//      as a liquidity pool and tracks untested / swept / consumed
+//      state for as long as it stays in the map.
+//   3. Volatility Budget Gauge -- ATR-based estimate of how much of
+//      the day's typical range has already been spent.
+//   4. Trade Permission Firewall -- folds 1-3 (plus a range-vs-spread
+//      check) into a chain of named PERMIT/DENY gates. Overall verdict
+//      is PERMIT only if every gate permits.
+//
+// Pine has no live spread feed, so the "Range vs Spread" gate compares
+// against a user-supplied assumed spread instead of a broker-reported one.
+// ---------------------------------------------------------------------
+indicator("Mother Candle Consolidation Suite", shorttitle="MCS", overlay=true, max_lines_count=500, max_boxes_count=50)
+
+// ---- inputs ----
+grp_mc = "Mother Candle"
+i_breakoutOnClose = input.bool(true, "Breakout requires CLOSE beyond range (else any wick)", group=grp_mc)
+
+grp_mm = "Liquidity Sweep Memory Map"
+i_maxLevels        = input.int(40, "Max levels remembered", minval=2, maxval=200, group=grp_mm)
+i_sweepBufferTicks = input.float(2.0, "Sweep confirmation buffer (ticks)", minval=0, group=grp_mm)
+
+grp_vb = "Volatility Budget Gauge"
+i_atrLen        = input.int(14, "ATR length", minval=1, group=grp_vb)
+i_budgetMult    = input.float(6.0, "Budget = ATR x this", minval=0.1, group=grp_vb)
+i_exhaustionPct = input.float(85.0, "Exhaustion threshold (% of budget)", minval=1, group=grp_vb)
+
+grp_fw = "Trade Permission Firewall"
+i_freshnessBars      = input.int(5, "Breakout freshness window (bars)", minval=1, group=grp_fw)
+i_assumedSpreadTicks = input.float(10.0, "Assumed spread (ticks) -- Pine has no live spread feed", minval=0, group=grp_fw)
+i_minRangeSpreadMult = input.float(8.0, "Mother range must exceed spread x this", minval=0.1, group=grp_fw)
+
+grp_disp = "Display"
+i_showDashboard = input.bool(true, "Show dashboard", group=grp_disp)
+i_showMemoryMap = input.bool(true, "Show liquidity memory map rays", group=grp_disp)
+
+colHigh = color.new(color.orange, 0)
+colLow  = color.new(color.teal, 0)
+
+// ---- types ----
+type LiqLevel
+    float price
+    int   formedBar
+    bool  isHighSide
+    int   state       // 0 untested, 1 taken bullish, 2 taken bearish, 3 consumed
+    int   stateBar
+    line  lineRef
+
+// ---- functions (Pine has no forward references -- define before use) ----
+f_repeat(_txt, _n) =>
+    string _r = ""
+    if _n > 0
+        for _i = 1 to _n
+            _r += _txt
+    _r
+
+f_register(array<LiqLevel> _map, float _price, int _formedBar, bool _isHighSide, int _maxLevels, bool _showLines, color _colHigh, color _colLow) =>
+    bool _dupe = false
+    for _i = 0 to array.size(_map) - 1
+        LiqLevel _l = array.get(_map, _i)
+        if _l.formedBar == _formedBar and _l.isHighSide == _isHighSide
+            _dupe := true
+    if not _dupe
+        line _ln = na
+        if _showLines
+            _ln := line.new(_formedBar, _price, bar_index, _price, extend=extend.right, style=line.style_dashed, color=_isHighSide ? _colHigh : _colLow, width=1)
+        LiqLevel _new = LiqLevel.new(_price, _formedBar, _isHighSide, 0, na, _ln)
+        array.push(_map, _new)
+        if array.size(_map) > _maxLevels
+            int _drop = -1
+            for _j = 0 to array.size(_map) - 1
+                if array.get(_map, _j).state != 0
+                    _drop := _j
+                    break
+            if _drop < 0
+                _drop := 0
+            LiqLevel _dropped = array.remove(_map, _drop)
+            if not na(_dropped.lineRef)
+                line.delete(_dropped.lineRef)
+
+f_updateMap(array<LiqLevel> _map, float _barHigh, float _barLow, float _barClose, int _barIdx, float _bufferPrice) =>
+    for _i = 0 to array.size(_map) - 1
+        LiqLevel _l = array.get(_map, _i)
+        if _l.state == 0 and _barIdx > _l.formedBar
+            if _l.isHighSide and _barHigh > _l.price + _bufferPrice
+                _l.state := _barClose < _l.price ? 2 : 3
+                _l.stateBar := _barIdx
+                if not na(_l.lineRef)
+                    line.delete(_l.lineRef)
+                    _l.lineRef := na
+            else if (not _l.isHighSide) and _barLow < _l.price - _bufferPrice
+                _l.state := _barClose > _l.price ? 1 : 3
+                _l.stateBar := _barIdx
+                if not na(_l.lineRef)
+                    line.delete(_l.lineRef)
+                    _l.lineRef := na
+
+f_nearestUntested(array<LiqLevel> _map, float _refPrice, bool _aboveSide) =>
+    float _bestPrice = na
+    int   _bestBar   = na
+    float _bestDist  = na
+    for _i = 0 to array.size(_map) - 1
+        LiqLevel _l = array.get(_map, _i)
+        if _l.state == 0 and ((_aboveSide and _l.price > _refPrice) or (not _aboveSide and _l.price < _refPrice))
+            float _d = math.abs(_l.price - _refPrice)
+            if na(_bestDist) or _d < _bestDist
+                _bestDist := _d
+                _bestPrice := _l.price
+                _bestBar := _l.formedBar
+    [_bestPrice, _bestBar]
+
+// ---- persistent state ----
+var float motherHigh    = na
+var float motherLow     = na
+var int   motherBar     = na
+var int   fillingCount  = 0
+var int   mcState       = 0   // 0 searching, 1 consolidating, 2 broken up, 3 broken down
+
+// Tracked separately from mcState: mcState reflects the CURRENT mini-range
+// (which can already be "consolidating" again one bar after a breakout, once
+// the breakout candle itself becomes the new mother candle). The firewall
+// needs "was there a breakout within the last N bars" independent of that,
+// so the last breakout event is remembered on its own.
+var int  lastBreakoutBar = na
+var bool lastBreakoutUp  = na
+
+var array<LiqLevel> memoryMap = array.new<LiqLevel>()
+
+var float dayHigh = na
+var float dayLow  = na
+
+var string g1txt = ""
+var string g2txt = ""
+var string g3txt = ""
+var string g4txt = ""
+var string g5txt = ""
+var bool   overallPermit    = false
+var float  lastRangeTicks   = na
+var int    lastFillingCount = 0
+var int    lastMcState      = 0
+var float  lastUsedPct      = na
+var float  lastAtr          = na
+var bool   lastExhausted    = false
+
+// ---- daily range: monotonic within the day, safe to update every tick ----
+newDay = ta.change(time("D")) != 0
+if newDay or na(dayHigh)
+    dayHigh := high
+    dayLow := low
+else
+    dayHigh := math.max(dayHigh, high)
+    dayLow := math.min(dayLow, low)
+
+// ---- core logic: only advance structural state on a CLOSED bar ----
+if barstate.isconfirmed
+    if na(motherHigh)
+        motherHigh := high
+        motherLow := low
+        motherBar := bar_index
+        fillingCount := 0
+        mcState := 1
+    else
+        bodyHigh = math.max(open, close)
+        bodyLow  = math.min(open, close)
+        if bodyHigh <= motherHigh and bodyLow >= motherLow
+            fillingCount += 1
+            mcState := 1
+        else
+            breakHigh = i_breakoutOnClose ? close : high
+            breakLow  = i_breakoutOnClose ? close : low
+            brokeUp   = breakHigh > motherHigh
+            brokeDown = breakLow  < motherLow
+            if brokeUp or brokeDown
+                lastBreakoutBar := bar_index
+                lastBreakoutUp  := brokeUp and not brokeDown
+                motherHigh := high
+                motherLow := low
+                motherBar := bar_index
+                fillingCount := 0
+                mcState := lastBreakoutUp ? 2 : 3
+            // else: a wick poked outside without qualifying as a breakout
+            // (e.g. breakoutOnClose=true, close still inside) -- range holds.
+
+    f_register(memoryMap, motherHigh, motherBar, true,  i_maxLevels, i_showMemoryMap, colHigh, colLow)
+    f_register(memoryMap, motherLow,  motherBar, false, i_maxLevels, i_showMemoryMap, colHigh, colLow)
+    f_updateMap(memoryMap, high, low, close, bar_index, i_sweepBufferTicks * syminfo.mintick)
+
+    atrVal       = ta.atr(i_atrLen)
+    sessionRange = dayHigh - dayLow
+    budget       = atrVal * i_budgetMult
+    usedPct      = budget > 0 ? math.min(200.0, sessionRange / budget * 100.0) : na
+    exhausted    = not na(usedPct) and usedPct >= i_exhaustionPct
+
+    rangeTicks = (motherHigh - motherLow) / syminfo.mintick
+
+    // Gate 1: a valid mother-candle range must exist at all
+    g1ok = not na(motherHigh) and rangeTicks > 0
+    g1txt := g1ok ?
+             "[OK] Consolidation Present -- range " + str.tostring(rangeTicks, "#.#") + " ticks since bar " + str.tostring(motherBar) :
+             "[X] Consolidation Present -- no valid mother-candle range yet."
+
+    // Gate 2: only consider a breakout while it is still fresh
+    barsSinceBreakout = na(lastBreakoutBar) ? na : bar_index - lastBreakoutBar
+    g2ok = not na(barsSinceBreakout) and barsSinceBreakout <= i_freshnessBars
+    g2txt := na(lastBreakoutBar) ?
+              "[X] Breakout Freshness -- no breakout has occurred yet." :
+              g2ok ?
+              "[OK] Breakout Freshness -- " + (lastBreakoutUp ? "up" : "down") + " breakout " + str.tostring(barsSinceBreakout) + " bar(s) ago." :
+              "[X] Breakout Freshness -- stale (" + str.tostring(barsSinceBreakout) + " bars ago, limit " + str.tostring(i_freshnessBars) + ")."
+
+    // Gate 3: the session must still have volatility budget left
+    g3ok = not na(usedPct) and not exhausted
+    g3txt := na(usedPct) ?
+              "[X] Volatility Budget -- unavailable (insufficient history)." :
+              g3ok ?
+              "[OK] Volatility Budget -- " + str.tostring(usedPct, "#.#") + "% of budget used." :
+              "[X] Volatility Budget -- " + str.tostring(usedPct, "#.#") + "% used; exhaustion risk."
+
+    // Gate 4: the breakout direction must still have untested liquidity ahead of it
+    float targetPrice = na
+    int   targetBar   = na
+    if not na(lastBreakoutBar)
+        [tp, tb] = f_nearestUntested(memoryMap, close, lastBreakoutUp)
+        targetPrice := tp
+        targetBar := tb
+    g4ok = not na(targetPrice)
+    g4txt := na(lastBreakoutBar) ?
+              "[X] Liquidity Draw Quality -- no breakout to evaluate a draw target for." :
+              g4ok ?
+              "[OK] Liquidity Draw Quality -- untested " + (lastBreakoutUp ? "buy" : "sell") + "-side liquidity at " + str.tostring(targetPrice, format.mintick) + "." :
+              "[X] Liquidity Draw Quality -- no untested liquidity pool remains in the breakout direction."
+
+    // Gate 5: the range must be meaningfully larger than the assumed spread
+    minRangeTicks = i_assumedSpreadTicks * i_minRangeSpreadMult
+    g5ok = rangeTicks >= minRangeTicks
+    g5txt := g5ok ?
+              "[OK] Range vs Spread -- range " + str.tostring(rangeTicks, "#.#") + " ticks clears assumed spread " + str.tostring(i_assumedSpreadTicks, "#.#") + " ticks." :
+              "[X] Range vs Spread -- range " + str.tostring(rangeTicks, "#.#") + " ticks too tight (need >= " + str.tostring(minRangeTicks, "#.#") + ")."
+
+    overallPermit := g1ok and g2ok and g3ok and g4ok and g5ok
+
+    lastRangeTicks := rangeTicks
+    lastFillingCount := fillingCount
+    lastMcState := mcState
+    lastUsedPct := usedPct
+    lastAtr := atrVal
+    lastExhausted := exhausted
+
+// ---- mother-candle box (visual) ----
+var box motherBox = na
+if not na(motherHigh)
+    boxCol = lastMcState == 1 ? color.new(color.gray, 70) : lastMcState == 2 ? color.new(color.green, 60) : color.new(color.red, 60)
+    if na(motherBox)
+        motherBox := box.new(motherBar, motherHigh, bar_index, motherLow, border_color=boxCol, bgcolor=lastMcState == 1 ? boxCol : na, extend=extend.right)
+    else
+        box.set_lefttop(motherBox, motherBar, motherHigh)
+        box.set_rightbottom(motherBox, bar_index, motherLow)
+        box.set_border_color(motherBox, boxCol)
+        box.set_bgcolor(motherBox, lastMcState == 1 ? boxCol : na)
+
+// ---- dashboard: current state of all four modules, redrawn on the last bar only ----
+var table dash = table.new(position.top_left, 1, 10, bgcolor=color.new(color.black, 20), border_width=1, border_color=color.gray)
+
+if i_showDashboard and barstate.islast
+    stateTxt = lastMcState == 1 ? "CONSOLIDATING" : lastMcState == 2 ? "BROKEN UP" : lastMcState == 3 ? "BROKEN DOWN" : "SEARCHING"
+
+    table.cell(dash, 0, 0, "Mother Candle Consolidation Suite (decision support only)", text_color=color.white, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 0, 1, "Mother Candle: " + stateTxt + " | range " + str.tostring(lastRangeTicks, "#.#") + " ticks | filling " + str.tostring(lastFillingCount), text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+
+    usedBars = na(lastUsedPct) ? 0 : int(math.round(math.min(100.0, lastUsedPct) / 10.0))
+    gauge = "[" + f_repeat("#", usedBars) + f_repeat("-", 10 - usedBars) + "]"
+    table.cell(dash, 0, 2, "Volatility Budget: " + gauge + " " + str.tostring(lastUsedPct, "#.#") + "% used (ATR " + str.tostring(lastAtr, format.mintick) + ")", text_color=lastExhausted ? color.orange : color.silver, text_size=size.small, text_halign=text.align_left)
+
+    untestedCount = 0
+    for i = 0 to array.size(memoryMap) - 1
+        if array.get(memoryMap, i).state == 0
+            untestedCount += 1
+    table.cell(dash, 0, 3, "Liquidity Memory Map: " + str.tostring(array.size(memoryMap)) + " level(s) tracked, " + str.tostring(untestedCount) + " untested", text_color=color.silver, text_size=size.small, text_halign=text.align_left)
+
+    table.cell(dash, 0, 4, "Trade Permission Firewall: " + (overallPermit ? "PERMIT" : "DENY"), text_color=overallPermit ? color.lime : color.red, text_size=size.small, text_halign=text.align_left)
+    table.cell(dash, 0, 5, g1txt, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(dash, 0, 6, g2txt, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(dash, 0, 7, g3txt, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(dash, 0, 8, g4txt, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
+    table.cell(dash, 0, 9, g5txt, text_color=color.silver, text_size=size.tiny, text_halign=text.align_left)
